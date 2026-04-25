@@ -1,0 +1,365 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <HX711.h>
+#include <math.h>
+
+// ═══════════════════════════════════════════
+//  PINS
+// ═══════════════════════════════════════════
+#define OLED_SDA    21
+#define OLED_SCL    22
+#define MPU_ADDR  0x68
+#define HX711_DT    15
+#define HX711_SCK   13
+
+// ═══════════════════════════════════════════
+//  OLED
+// ═══════════════════════════════════════════
+#define OLED_W 128
+#define OLED_H  64
+Adafruit_SSD1306 oled(OLED_W, OLED_H, &Wire, -1);
+
+// ═══════════════════════════════════════════
+//  HX711
+// ═══════════════════════════════════════════
+HX711 scale;
+const float CAL_FACTOR = -183.5;
+
+// ═══════════════════════════════════════════
+//  THRESHOLDS
+// ═══════════════════════════════════════════
+#define WT_NOISE        1.5
+#define WT_DRINK_MAX   35.0
+#define WT_REFILL_MIN   1.0
+#define AV_VIOLENT_MIN 18.0
+#define STABLE_BAND     3.0
+
+// ═══════════════════════════════════════════
+//  MPU6050
+// ═══════════════════════════════════════════
+void mpuWrite(byte reg, byte val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg); Wire.write(val);
+  Wire.endTransmission();
+}
+
+int16_t readWord(byte reg) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPU_ADDR, 2, true);
+  return (Wire.read() << 8) | Wire.read();
+}
+
+// ═══════════════════════════════════════════
+//  WEIGHT SMOOTHING — fast 3 reading buffer
+// ═══════════════════════════════════════════
+const int WBUF = 3;
+float wBuf[WBUF] = {0};
+int   wIdx = 0;
+
+float smoothWeight(float v) {
+  wBuf[wIdx] = v;
+  wIdx = (wIdx + 1) % WBUF;
+  float s = 0;
+  for (int i = 0; i < WBUF; i++) s += wBuf[i];
+  return s / WBUF;
+}
+
+// ═══════════════════════════════════════════
+//  ANGVEL SMOOTHING
+// ═══════════════════════════════════════════
+const int AVBUF = 3;
+float avBuf[AVBUF] = {0};
+int   avIdx = 0;
+
+float smoothAV(float v) {
+  avBuf[avIdx] = v;
+  avIdx = (avIdx + 1) % AVBUF;
+  float s = 0;
+  for (int i = 0; i < AVBUF; i++) s += avBuf[i];
+  return s / AVBUF;
+}
+
+// ═══════════════════════════════════════════
+//  STABLE CHECK
+// ═══════════════════════════════════════════
+bool isStable() {
+  float mn = wBuf[0], mx = wBuf[0];
+  for (int i = 1; i < WBUF; i++) {
+    if (wBuf[i] < mn) mn = wBuf[i];
+    if (wBuf[i] > mx) mx = wBuf[i];
+  }
+  return (mx - mn) < STABLE_BAND;
+}
+
+// ═══════════════════════════════════════════
+//  CLASSIFIER
+// ═══════════════════════════════════════════
+String classify(float loss, float angle, float angVel) {
+
+  float gain = -loss;  // positive when weight increasing
+
+  // 1. REFILL — weight going UP continuously
+  //    Even small gain + upright = refill
+  if (gain > WT_REFILL_MIN && angle < 60.0)
+    return "REFILL";
+
+  // 2. IDLE — weight stable
+  if (abs(loss) < WT_NOISE)
+    return "IDLE";
+
+  // 3. DISCARD — sudden spike in angvel
+  //    + weight drops
+  if (loss > WT_NOISE && angVel > AV_VIOLENT_MIN)
+    return "DISCARD";
+
+  // 4. DISCARD — weight dropping too fast
+  if (loss > WT_DRINK_MAX)
+    return "DISCARD";
+
+  // 5. DRINKING — angle present + slow weight loss
+  //    + calm movement
+  if (loss > WT_NOISE &&
+      loss < WT_DRINK_MAX &&
+      angVel < AV_VIOLENT_MIN &&
+      angle > 5.0)
+    return "DRINKING";
+
+  // 6. DRINKING — even at low angle
+  //    if weight reducing slowly and calmly
+  if (loss > WT_NOISE &&
+      loss < WT_DRINK_MAX &&
+      angVel < AV_VIOLENT_MIN)
+    return "DRINKING";
+
+  return "IDLE";
+}
+
+// ═══════════════════════════════════════════
+//  STATE
+// ═══════════════════════════════════════════
+float  curWeight  = 0.0;
+float  curAngle   = 0.0;
+float  curAngVel  = 0.0;
+float  curLoss    = 0.0;
+float  prevWeight = 0.0;
+String curEvent   = "IDLE";
+bool   stable     = false;
+int    dotCount   = 0;
+
+unsigned long lastRead    = 0;
+unsigned long lastDisplay = 0;
+
+// ═══════════════════════════════════════════
+//  DRAW DISPLAY
+// ═══════════════════════════════════════════
+void drawDisplay() {
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+
+  // ── TOP BAR ──
+  oled.fillRect(0, 0, 128, 12, SSD1306_WHITE);
+  oled.setTextColor(SSD1306_BLACK);
+  oled.setTextSize(1);
+  oled.setCursor(2, 2);
+
+  if (curEvent == "DRINKING") {
+    oled.print("DRINKING");
+    dotCount = (dotCount + 1) % 4;
+    for (int i = 0; i < dotCount; i++) oled.print(".");
+    oled.setCursor(80, 2);
+    oled.print(stable ? "STABLE" : "wait..");
+  }
+  else if (curEvent == "DISCARD") {
+    oled.print("!! DISCARD !!");
+  }
+  else if (curEvent == "REFILL") {
+    oled.print("++ REFILL ++");
+  }
+  else {
+    oled.print("IDLE . . .");
+    oled.setCursor(86, 2);
+    oled.print(stable ? "STBL" : "");
+  }
+  oled.setTextColor(SSD1306_WHITE);
+
+  // ── VERTICAL DIVIDER ──
+  oled.drawLine(64, 12, 64, 64, SSD1306_WHITE);
+
+  // ── LEFT — sensor values ──
+  oled.setTextSize(1);
+
+  oled.setCursor(0, 15);
+  oled.print("Wt:");
+  oled.print((int)curWeight);
+  oled.print("g");
+
+  oled.setCursor(0, 25);
+  oled.print("An:");
+  oled.print((int)curAngle);
+  oled.print("d");
+
+  oled.setCursor(0, 35);
+  oled.print("AV:");
+  oled.print((int)curAngVel);
+  oled.print("d/s");
+
+  oled.setCursor(0, 45);
+  oled.print("Ls:");
+  if (curLoss >= 0) oled.print("+");
+  oled.print((int)curLoss);
+  oled.print("g");
+
+  oled.setCursor(0, 55);
+  oled.print(stable ? "STB:YES" : "STB:NO ");
+
+  // ── RIGHT — visual bars ──
+
+  // Weight bar 0-2000g
+  oled.setCursor(67, 14);
+  oled.print("Wt");
+  oled.drawRect(67, 22, 58, 6, SSD1306_WHITE);
+  int wBar = (int)((curWeight / 2000.0) * 54);
+  if (wBar > 54) wBar = 54;
+  if (wBar > 0) oled.fillRect(69, 24, wBar, 2, SSD1306_WHITE);
+
+  // Angle bar 0-180°
+  oled.setCursor(67, 31);
+  oled.print("An");
+  oled.drawRect(67, 39, 58, 6, SSD1306_WHITE);
+  int aBar = (int)((curAngle / 180.0) * 54);
+  if (aBar > 54) aBar = 54;
+  if (aBar > 0) oled.fillRect(69, 41, aBar, 2, SSD1306_WHITE);
+
+  // AngVel bar 0-50°/s
+  oled.setCursor(67, 48);
+  oled.print("AV");
+  oled.drawRect(67, 56, 58, 6, SSD1306_WHITE);
+  int vBar = (int)((curAngVel / 50.0) * 54);
+  if (vBar > 54) vBar = 54;
+  if (vBar > 0) oled.fillRect(69, 58, vBar, 2, SSD1306_WHITE);
+
+  oled.display();
+}
+
+// ═══════════════════════════════════════════
+//  SETUP
+// ═══════════════════════════════════════════
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(OLED_SDA, OLED_SCL);
+  delay(1000);
+
+  // OLED
+  if (!oled.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED FAIL");
+    while (true);
+  }
+
+  // MPU6050
+  mpuWrite(0x6B, 0x00);
+  delay(100);
+  mpuWrite(0x1C, 0x00);
+  mpuWrite(0x1B, 0x00);
+
+  // HX711 — fast mode
+  scale.begin(HX711_DT, HX711_SCK);
+  scale.set_scale(CAL_FACTOR);
+
+  // switch HX711 to 80 samples per second
+  pinMode(HX711_SCK, OUTPUT);
+  digitalWrite(HX711_SCK, HIGH);
+  delayMicroseconds(100);
+  digitalWrite(HX711_SCK, LOW);
+  delay(500);
+
+  // splash
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(1);
+  oled.setCursor(20,  6); oled.print("Smart Bottle");
+  oled.setCursor(12, 18); oled.print("TEST MODE v2.0");
+  oled.setCursor(8,  32); oled.print("Remove all weight");
+  oled.setCursor(20, 46); oled.print("Taring in 3s");
+  oled.display();
+  delay(3000);
+
+  // tare with long settling
+  oled.clearDisplay();
+  oled.setCursor(16, 24); oled.print("Taring scale...");
+  oled.display();
+  delay(2000);
+  scale.tare(20);
+  delay(1000);
+
+  oled.clearDisplay();
+  oled.setCursor(24, 20); oled.print("Tare done!");
+  oled.setCursor(12, 34); oled.print("Place bottle now");
+  oled.setCursor(20, 48); oled.print("Starting...");
+  oled.display();
+  delay(2000);
+
+  // init buffers with zero
+  for (int i = 0; i < WBUF; i++) wBuf[i] = 0;
+  for (int i = 0; i < AVBUF; i++) avBuf[i] = 0;
+
+  lastRead    = millis();
+  lastDisplay = millis();
+
+  Serial.println("=== TEST MODE v2.0 ===");
+  Serial.println("Fast mode: 100ms read, 1 sample per reading");
+  Serial.println("Wt(g) | An(d) | AV(d/s) | Ls(g) | Stable | Event");
+}
+
+// ═══════════════════════════════════════════
+//  LOOP
+// ═══════════════════════════════════════════
+void loop() {
+  unsigned long now = millis();
+
+  // ── Read every 100ms ──
+  if (now - lastRead >= 100) {
+    lastRead = now;
+
+    // Weight — 1 sample only for speed
+    if (scale.is_ready()) {
+      float raw = scale.get_units(1);
+      if (raw < 0) raw = 0;
+      prevWeight = curWeight;
+      curWeight  = smoothWeight(raw);
+      curLoss    = prevWeight - curWeight;
+    }
+
+    // MPU6050
+    float ax = readWord(0x3B) / 16384.0;
+    float ay = readWord(0x3D) / 16384.0;
+    float az = readWord(0x3F) / 16384.0;
+    float wx = readWord(0x43) / 131.0;
+    float wy = readWord(0x45) / 131.0;
+    float wz = readWord(0x47) / 131.0;
+
+    float horiz = sqrt(ax*ax + ay*ay);
+    curAngle    = atan2(horiz, az) * 180.0 / PI;
+    curAngVel   = smoothAV(sqrt(wx*wx + wy*wy + wz*wz));
+    stable      = isStable();
+
+    // classify
+    curEvent = classify(curLoss, curAngle, curAngVel);
+
+    // serial
+    Serial.print("Wt:");     Serial.print(curWeight,  1);
+    Serial.print("g  An:");  Serial.print(curAngle,   1);
+    Serial.print("d  AV:");  Serial.print(curAngVel,  1);
+    Serial.print("  Ls:");   Serial.print(curLoss,    1);
+    Serial.print("g  Stb:"); Serial.print(stable ? "YES" : "NO ");
+    Serial.print("  Ev:");   Serial.println(curEvent);
+  }
+
+  // ── Display every 150ms ──
+  if (now - lastDisplay >= 150) {
+    lastDisplay = now;
+    drawDisplay();
+  }
+}
